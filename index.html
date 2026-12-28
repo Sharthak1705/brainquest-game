@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Brain Sprint</title>
+<script src="https://sdk.crazygames.com/crazygames-sdk-v3.js"></script>
+<style>
+  * { box-sizing:border-box; margin:0; padding:0; user-select:none; -webkit-user-select:none; -webkit-tap-highlight-color:transparent; }
+  html,body { width:100%; height:100%; overflow:hidden; background:#151a35; color:#fff; font-family:system-ui,Arial,sans-serif; }
+  body { touch-action:none; }
+  #app { height:100%; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:1.6vh; padding:8px; }
+  #hud, #bar { width:min(94vw,520px); }
+  #hud { display:flex; justify-content:space-between; font-size:clamp(13px,3vh,18px); font-weight:700; }
+  #bar { height:8px; background:#2b3260; border-radius:4px; overflow:hidden; }
+  #fill { height:100%; width:100%; background:#4ee1a0; }
+  #title { font-size:clamp(16px,4vh,24px); font-weight:800; text-align:center; min-height:1.3em; }
+  #board { width:min(92vw,64vh,460px); height:min(92vw,64vh,460px); display:grid; gap:8px; position:relative; }
+  button { border:0; border-radius:12px; background:#343c75; color:#fff; font:800 clamp(18px,5vh,30px) system-ui,Arial; cursor:pointer; }
+  button:active { transform:scale(.96); }
+  .lit { background:#ffd23f; }
+  .good { background:#2fbf7f; }
+  .bad { background:#e5484d; }
+  .prompt { grid-column:1/-1; display:flex; align-items:center; justify-content:center; font-size:clamp(30px,10vh,58px); font-weight:900; }
+  #over { position:fixed; inset:0; background:rgba(10,12,30,.94); display:none; flex-direction:column; align-items:center; justify-content:center; gap:14px; text-align:center; }
+  #over h1 { font-size:clamp(26px,7vh,40px); }
+  #over button { padding:12px 28px; font-size:20px; min-width:240px; }
+  #again { background:#2fbf7f; }
+  #mute { position:fixed; right:8px; bottom:8px; width:40px; height:40px; font-size:18px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="hud"><span id="score"></span><span id="level"></span><span id="lives"></span><span id="best"></span></div>
+  <div id="bar"><div id="fill"></div></div>
+  <div id="title"></div>
+  <div id="board"></div>
+</div>
+<div id="over">
+  <h1>Game Over</h1>
+  <p id="result"></p>
+  <button id="revive">&#9654; Watch ad: +1 life</button>
+  <button id="again">Play again</button>
+</div>
+<button id="mute" aria-label="Sound">&#128266;</button>
+
+<script>
+"use strict";
+// Keep false for Basic Launch (ads are disabled there). Set true for Full Launch.
+const ADS_ENABLED = false;
+
+const $ = id => document.getElementById(id);
+const board = $("board");
+const rnd = n => Math.floor(Math.random() * n);
+const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = rnd(i + 1); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+
+let sdk = null, playing = false, adRunning = false;
+let score, lives, level, best = 0, revived, locked, kind = 0;
+let tasks = [], timeLeft = 0, timeMax = 0, last = 0;
+
+/* ---------- CrazyGames SDK ---------- */
+async function initSDK() {
+  try {
+    const s = window.CrazyGames && window.CrazyGames.SDK;
+    if (!s) return;
+    await s.init();
+    if (s.environment === "disabled") return;
+    sdk = s;
+    const saved = Number(sdk.data.getItem("brainSprintBest")) || 0;
+    best = Math.max(best, saved);
+    soundOffBySite = !!sdk.game.settings.muteAudio;
+    sdk.game.addSettingsChangeListener(v => { soundOffBySite = !!v.muteAudio; });
+    if (playing) sdk.game.gameplayStart();
+    hud();
+  } catch (e) { console.log("SDK unavailable", e); }
+}
+function setPlaying(v) {
+  if (playing === v) return;
+  playing = v;
+  if (sdk) v ? sdk.game.gameplayStart() : sdk.game.gameplayStop();
+}
+function showAd(type, done) {
+  if (!ADS_ENABLED || !sdk) return done(false);
+  const finish = ok => { adRunning = false; done(ok); };
+  adRunning = true;
+  sdk.ad.requestAd(type, {
+    adStarted: () => {},
+    adFinished: () => finish(true),
+    adError: () => finish(false)
+  });
+}
+
+/* ---------- Sound ---------- */
+let audio, muted = false, soundOffBySite = false;
+function beep(freq, len = 0.1) {
+  if (muted || soundOffBySite || adRunning) return;
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    if (audio.state === "suspended") audio.resume();
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.frequency.value = freq;
+    g.gain.setValueAtTime(0.12, audio.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + len);
+    o.connect(g); g.connect(audio.destination);
+    o.start(); o.stop(audio.currentTime + len);
+  } catch (e) {}
+}
+
+/* ---------- Helpers ---------- */
+const later = (ms, fn) => tasks.push({ ms, fn });
+function hud() {
+  $("score").textContent = "Score " + score;
+  $("level").textContent = "Level " + level;
+  $("lives").textContent = "❤".repeat(lives);
+  $("best").textContent = "Best " + best;
+}
+function setup(title, cols, rows) {
+  board.innerHTML = "";
+  board.style.gridTemplateColumns = `repeat(${cols},1fr)`;
+  board.style.gridTemplateRows = `repeat(${rows},1fr)`;
+  $("title").textContent = title;
+}
+function tile(text, onTap) {
+  const b = document.createElement("button");
+  b.textContent = text;
+  b.onpointerdown = () => { if (!locked && !adRunning) onTap(b); };
+  board.appendChild(b);
+  return b;
+}
+function prompt_(text, color) {
+  const d = document.createElement("div");
+  d.className = "prompt";
+  d.textContent = text;
+  if (color) d.style.color = color;
+  board.appendChild(d);
+}
+const startTimer = sec => { timeLeft = timeMax = sec; };
+
+/* ---------- Mini games ---------- */
+function memory() {
+  const n = level < 4 ? 3 : level < 9 ? 4 : 5;
+  const count = Math.min(2 + Math.ceil(level / 2), n * n - 3);
+  const targets = new Set(shuffle([...Array(n * n).keys()]).slice(0, count));
+  let found = 0;
+  setup("Memorise the yellow tiles", n, n);
+  const tiles = [...Array(n * n).keys()].map(i => tile("", b => {
+    if (b.classList.contains("good")) return;
+    if (!targets.has(i)) { b.classList.add("bad"); targets.forEach(t => tiles[t].classList.add("lit")); return lose(); }
+    b.classList.add("good"); beep(500 + found * 60);
+    if (++found === count) win();
+  }));
+  locked = true;
+  targets.forEach(t => tiles[t].classList.add("lit"));
+  later(1100 + count * 180, () => {
+    targets.forEach(t => tiles[t].classList.remove("lit"));
+    $("title").textContent = "Now tap them!";
+    locked = false; startTimer(4 + count);
+  });
+}
+function order() {
+  const total = Math.min(6 + level, 16), n = total <= 9 ? 3 : 4;
+  const start = level < 6 ? 1 : 1 + rnd(40);
+  let next = start;
+  setup("Tap from smallest to biggest", n, n);
+  const cells = shuffle([...Array(n * n).keys()].map(i => i < total ? start + i : null));
+  cells.forEach(v => {
+    const b = tile(v === null ? "" : v, el => {
+      if (v !== next) { el.classList.add("bad"); return lose(); }
+      el.classList.add("good"); el.onpointerdown = null; beep(400 + (next - start) * 40);
+      if (++next === start + total) win();
+    });
+    if (v === null) b.style.visibility = "hidden";
+  });
+  startTimer(Math.max(total * 1.4 - level * 0.2, total * 0.8));
+}
+const COLORS = [["RED", "#ff5a5f"], ["BLUE", "#4da3ff"], ["GREEN", "#3ddc84"], ["YELLOW", "#ffd23f"]];
+function colors() {
+  const word = rnd(4), ink = (word + 1 + rnd(3)) % 4;
+  setup("Tap the INK colour, not the word", 2, 3);
+  prompt_(COLORS[word][0], COLORS[ink][1]);
+  shuffle([0, 1, 2, 3]).forEach(i => tile(COLORS[i][0], b => {
+    if (i !== ink) { b.classList.add("bad"); return lose(); }
+    b.classList.add("good"); win();
+  }));
+  startTimer(Math.max(6 - level * 0.25, 2.5));
+}
+function math() {
+  const max = 8 + level * 3;
+  let a = 2 + rnd(max), b = 2 + rnd(max), op = level < 3 ? "+" : ["+", "−", "×"][rnd(3)], ans;
+  if (op === "×") { a = 2 + rnd(Math.min(level + 3, 12)); b = 2 + rnd(9); ans = a * b; }
+  else if (op === "−") { if (b > a) [a, b] = [b, a]; ans = a - b; }
+  else ans = a + b;
+  const opts = new Set([ans]);
+  while (opts.size < 4) { const v = ans + rnd(11) - 5; if (v >= 0) opts.add(v); }
+  setup("Solve it", 2, 3);
+  prompt_(`${a} ${op} ${b}`);
+  shuffle([...opts]).forEach(v => tile(v, el => {
+    if (v !== ans) { el.classList.add("bad"); return lose(); }
+    el.classList.add("good"); win();
+  }));
+  startTimer(Math.max(9 - level * 0.3, 4));
+}
+const GAMES = [memory, order, colors, math];
+
+/* ---------- Game flow ---------- */
+function round() {
+  tasks = []; locked = false; timeMax = 0;
+  $("fill").style.width = "100%";
+  hud(); GAMES[kind]();
+}
+function win() {
+  locked = true; timeMax = 0;
+  score += 10 * level + Math.round(timeLeft * 2);
+  beep(880, 0.2); hud();
+  $("title").textContent = "Great!";
+  later(600, () => { kind = (kind + 1) % GAMES.length; level++; round(); });
+}
+function lose() {
+  locked = true; timeMax = 0;
+  lives--; beep(160, 0.3); hud();
+  $("title").textContent = lives ? "Try again" : "Out of lives";
+  later(1100, () => lives ? round() : gameOver());
+}
+function gameOver() {
+  setPlaying(false);
+  if (score > best) {
+    best = score;
+    try { sdk ? sdk.data.setItem("brainSprintBest", String(best)) : localStorage.setItem("brainSprintBest", best); } catch (e) {}
+  }
+  hud();
+  $("result").textContent = `Score ${score} · Level ${level} · Best ${best}`;
+  $("revive").style.display = ADS_ENABLED && sdk && !revived ? "" : "none";
+  $("over").style.display = "flex";
+}
+function newGame() {
+  score = 0; lives = 3; level = 1; kind = 0; revived = false;
+  $("over").style.display = "none";
+  setPlaying(true); round();
+}
+$("again").onclick = () => { if (!adRunning) showAd("midgame", newGame); };
+$("revive").onclick = () => {
+  if (adRunning) return;
+  showAd("rewarded", ok => {
+    if (!ok) { $("revive").style.display = "none"; return; }
+    revived = true; lives = 1;
+    $("over").style.display = "none";
+    setPlaying(true); round();
+  });
+};
+$("mute").onclick = () => { muted = !muted; $("mute").textContent = muted ? "🔇" : "🔊"; };
+addEventListener("contextmenu", e => e.preventDefault());
+addEventListener("keydown", e => { if ([" ", "ArrowUp", "ArrowDown"].includes(e.key)) e.preventDefault(); });
+
+function loop(now) {
+  const dt = Math.min(now - last, 100); last = now;
+  if (!adRunning) {
+    const due = [];
+    tasks = tasks.filter(t => (t.ms -= dt) > 0 || (due.push(t), false));
+    due.forEach(t => t.fn());
+    if (timeMax && !locked) {
+      timeLeft = Math.max(0, timeLeft - dt / 1000);
+      $("fill").style.width = (timeLeft / timeMax * 100) + "%";
+      if (timeLeft === 0) lose();
+    }
+  }
+  requestAnimationFrame(loop);
+}
+
+try { best = Number(localStorage.getItem("brainSprintBest")) || 0; } catch (e) {}
+newGame();
+requestAnimationFrame(t => { last = t; loop(t); });
+initSDK();
+</script>
+</body>
+</html>
